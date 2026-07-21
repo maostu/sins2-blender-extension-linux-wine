@@ -1,11 +1,12 @@
-import json, os
-
+import json
+import os 
+from ...constants import APPDATA
 
 class TemplateManager:
     def __init__(self):
         self.templates_file = os.path.join(
-            os.environ["LOCALAPPDATA"],
-            "sins2",
+            APPDATA, 
+            "sins2", 
             "sins2-blender-extension",
             "camera_templates.json",
         )

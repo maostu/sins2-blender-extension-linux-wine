@@ -1,4 +1,6 @@
-import tempfile, os
+import tempfile
+import os
+import sys
 from mathutils import Matrix, Vector
 
 TEMP_DIR = tempfile.gettempdir()
@@ -7,10 +9,16 @@ MESHPOINT_COLOR = (0.18039216101169586, 0.7686275243759155, 1.0)
 GAME_MATRIX = Matrix(((-1, 0, 0, 0), (0, 0, 1, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
 MESHPOINT_MATRIX = Matrix(((-1, 0, 0, 0), (0, 1, 0, 0), (0, 0, -1, 0), (0, 0, 0, 1)))
 
-ADDON_SETTINGS_FILE = os.path.join(
-    os.environ["LOCALAPPDATA"], "sins2", "sins2-blender-extension", "settings.json"
-)
+APPDATA = None
+if sys.platform == "win32": 
+    APPDATA = os.environ["LOCALAPPDATA"]
+else: 
+    APPDATA = os.getenv("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
 
+ADDON_SETTINGS_FILE = os.path.join(
+    APPDATA, "sins2", "sins2-blender-extension", "settings.json"
+)
+ 
 TEMP_TEXTURES_PATH = os.path.join(TEMP_DIR, "sins2-blender-extension.tmp.textures.dir")
 
 CWD_PATH = os.path.dirname(os.path.abspath(__file__))
