@@ -8,7 +8,7 @@ from ....constants import (
 )
 from .filesystem import normalize, rename
 from .mesh import MeshMaterial, ShieldEffect
-import bpy, os, json, re, subprocess
+import bpy, os, json, re, shutil, subprocess, sys
 
 
 class MeshException(Exception):
@@ -217,8 +217,41 @@ def make_meshpoint_rules(mesh, rules):
     return invalid_meshpoints
 
 
+def _to_tool_path(path):
+    if sys.platform == "win32":
+        return path
+    return "Z:" + os.path.abspath(path).replace("/", "\\")
+
+
+def _wine_cmd(exe_path, *args):
+    if sys.platform == "win32":
+        return [exe_path, *args]
+    wine = shutil.which("wine")
+    if not wine:
+        raise MeshException(
+            "ERROR",
+            "Wine is required on Linux/macOS to run Windows modding tools, but 'wine' was not found in PATH.",
+        )
+    return [wine, exe_path, *args]
+
+
+def _tool_env():
+    if sys.platform == "win32":
+        return None
+    env = dict(os.environ)
+    env.setdefault("WINEDEBUG", "-all")
+    return env
+
+
 def convert_rebellion_mesh(file_path, dest_path, mode):
-    subprocess.run([REBELLION_MESHBUILDER_EXE, "mesh", file_path, dest_path, mode])
+    cmd = _wine_cmd(
+        REBELLION_MESHBUILDER_EXE,
+        "mesh",
+        _to_tool_path(file_path),
+        _to_tool_path(dest_path),
+        mode,
+    )
+    subprocess.run(cmd, env=_tool_env())
     with open(dest_path, "r+") as f:
         lines = f.readlines()
 
@@ -242,14 +275,20 @@ def clear_leftovers(export_dir):
 
 def run_meshbuilder(file_path, dest_path):
     try:
-        args = [
+        args = _wine_cmd(
             MESHBUILDER_EXE,
-            f"--input_path={file_path}",
-            f"--output_folder_path={dest_path}",
+            f"--input_path={_to_tool_path(file_path)}",
+            f"--output_folder_path={_to_tool_path(dest_path)}",
             "--mesh_output_format=binary",
-        ]
+        )
+        wrote_mesh = False
+        beautify_missing = False
         with subprocess.Popen(
-            args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=_tool_env(),
         ) as f:
             for line in f.stdout:
                 text = line.strip()
@@ -264,12 +303,53 @@ def run_meshbuilder(file_path, dest_path):
                     text,
                 ):
                     raise MeshException("ERROR", text)
+                elif text.startswith("Writing ") and text.endswith(".mesh"):
+                    wrote_mesh = True
+                elif "run-beautify.py not found" in text:
+                    beautify_missing = True
                 print(text)
+            f.wait()
+            if f.returncode != 0 and not (wrote_mesh and beautify_missing):
+                clear_leftovers(dest_path)
+                raise MeshException(
+                    "ERROR", f"MeshBuilder failed with exit code {f.returncode}"
+                )
     except subprocess.CalledProcessError as e:
         if not str(e.stderr).strip().endswith("not found"):
             clear_leftovers(dest_path)
         print(e)
 
 
-def run_texconv(texture, temp_dir):
-    subprocess.run([TEXCONV_EXE, "-m", "1", "-y", "-f", "BC7_UNORM", "-r", texture, "-o", temp_dir])
+def run_texconv(texture, temp_dir, as_png=False, reconstruct_z=False):
+    if sys.platform == "win32":
+        cmd = [
+            TEXCONV_EXE,
+            "-m",
+            "1",
+            "-y",
+            "-f",
+            "BC7_UNORM",
+            "-r",
+            texture,
+            "-o",
+            temp_dir,
+        ]
+    else:
+        fmt_args = (
+            ["-f", "R8G8B8A8_UNORM", "-ft", "png"] if as_png else ["-f", "BC7_UNORM"]
+        )
+        extra_args = ["-reconstructz"] if reconstruct_z else []
+        cmd = _wine_cmd(
+            TEXCONV_EXE,
+            "-nologo",
+            "-nogpu",
+            "-m",
+            "1",
+            "-y",
+            *fmt_args,
+            *extra_args,
+            "-o",
+            _to_tool_path(temp_dir),
+            _to_tool_path(texture),
+        )
+    subprocess.run(cmd, env=_tool_env(), check=True)

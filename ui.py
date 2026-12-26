@@ -1110,7 +1110,7 @@ def is_rebellion_mesh(file_path):
             pass
 
     with open(file_path, "rb") as f:
-        header = f.read(4).decode("utf-8")
+        header = f.read(4).decode("utf-8", errors="ignore")
         if header.startswith("BIN"):
             return True
 
@@ -1118,7 +1118,7 @@ def is_rebellion_mesh(file_path):
 
 
 def import_mesh(self, file_path):
-    mesh_name = file_path.rsplit("\\", 1)[1].split(".mesh")[0]
+    mesh_name = os.path.basename(file_path).split(".mesh")[0]
     mesh = bpy.data.meshes.new(name=mesh_name)
     print("Loading: ", mesh_name)
     try:
@@ -1384,51 +1384,43 @@ def export_mesh(original_transforms_arr):
 
 
 def sanitize_mesh_binary(reader, export_dir, mesh_name, meshes):
+    buf = reader.buffer
+    out = bytearray(buf[: reader.meshpoint_offset_start])
+
     curr_offset = reader.meshpoint_offset_start
+    for _ in range(len(reader.mesh_data["meshpoints"])):
+        orig_len = reader.u32_at_offset(curr_offset)
+        name_start = curr_offset + 4
+        name_end = name_start + orig_len
+        orig_name = buf[name_start:name_end].decode("utf-8")
+        clean_name = re.sub(r"-\d+$", "", orig_name).encode("utf-8")
+
+        out.extend(pack("I", len(clean_name)))
+        out.extend(clean_name)
+        out.extend(buf[name_end : name_end + 50])
+        curr_offset = name_end + 50
+
+    out.extend(buf[curr_offset : reader.materials_offset_start])
+
     curr_mat_offset = reader.materials_offset_start
-    new_buffer = bytearray(reader.buffer)
-
-    for mesh in meshes:
-        for meshpoint in mesh.children:
-            if meshpoint.hide_get():
-                continue
-
-            name_length = reader.u32_at_offset(curr_offset)
-            new_name = re.sub(r"\b-\d+\b", "", meshpoint.name).encode("utf-8")
-
-            start = 4 + curr_offset
-            end = start + name_length
-            new_buffer[start:end] = pack(f"{len(meshpoint.name)}s", new_name)
-
-            curr_offset += 4 + name_length + 50
-
-    buffer_end = len(new_buffer)
-    material_bytes = bytearray(new_buffer[: reader.materials_offset_start])
-    mats_sorted = []
-    unique_mats = set()
-
-    for mesh in meshes:
-        for mat in get_avaliable_sorted_materials(mesh):
-            if mat not in unique_mats:
-                unique_mats.add(mat)
-                mats_sorted.append(mat)
-
-    # consume prefixes
-    for material in sorted(mats_sorted):
+    prefix = f"{mesh_name}_"
+    for _ in range(len(reader.mesh_data["materials"])):
         old_name_length = reader.u32_at_offset(curr_mat_offset)
+        mat_start = curr_mat_offset + 4
+        mat_end = mat_start + old_name_length
+        old_name = buf[mat_start:mat_end].decode("utf-8")
+        clean_mat = old_name[len(prefix) :] if old_name.startswith(prefix) else old_name
+        material_name = clean_mat.encode("utf-8")
 
-        material_name = material.encode("utf-8")
-        material_bytes.extend(pack("I", len(material_name)))
-        material_bytes.extend(material_name)
+        out.extend(pack("I", len(material_name)))
+        out.extend(material_name)
+        curr_mat_offset = mat_end
 
-        curr_mat_offset += 4 + old_name_length
-
-    material_bytes.extend(new_buffer[curr_mat_offset:buffer_end])
-    new_buffer = material_bytes
+    out.extend(buf[curr_mat_offset:])
 
     file_path = os.path.join(export_dir, f"{mesh_name}.mesh")
     with open(file_path, "wb") as f:
-        f.write(new_buffer)
+        f.write(out)
 
 
 class SINSII_OT_Export_Mesh(bpy.types.Operator, ExportHelper):
@@ -1459,9 +1451,8 @@ class SINSII_OT_Export_Mesh(bpy.types.Operator, ExportHelper):
         return context.mode == "OBJECT"
 
     def execute(self, context):
-        __ = self.filepath.rsplit("\\", 1)
-        EXPORT_DIR = __[0]
-        MESH_NAME = __[1].lower().strip()
+        EXPORT_DIR, mesh_filename = os.path.split(self.filepath)
+        MESH_NAME = mesh_filename.lower().strip()
 
         try:
             export(self, MESH_NAME, EXPORT_DIR)
@@ -1502,16 +1493,54 @@ def add_driver(node_id, node, name, data_path, driver):
 
 
 def load_texture(node, texture):
+    if not texture:
+        return
     try:
-        # convert to usable formats for blender
         tex_file = os.path.basename(texture)
-        tmp_texture_path = os.path.join(TEMP_TEXTURES_PATH, tex_file)
+        if sys.platform != "win32":
+            if os.path.exists(texture):
+                img = bpy.data.images.get(tex_file)
+                if not img:
+                    img = bpy.data.images.load(texture)
+                if img.size[0] > 0 and img.has_data:
+                    node.image = img
+                else:
+                    bpy.data.images.remove(img)
+                    os.makedirs(TEMP_TEXTURES_PATH, exist_ok=True)
+                    base_name = os.path.splitext(tex_file)[0]
+                    tmp_png_upper = os.path.join(TEMP_TEXTURES_PATH, base_name + ".PNG")
+                    tmp_png_lower = os.path.join(TEMP_TEXTURES_PATH, base_name + ".png")
+                    tmp_png_path = (
+                        tmp_png_upper if os.path.exists(tmp_png_upper) else tmp_png_lower
+                    )
+                    if not os.path.exists(tmp_png_path):
+                        run_texconv(
+                            texture,
+                            TEMP_TEXTURES_PATH,
+                            as_png=True,
+                            reconstruct_z=(node.label == "_nrm"),
+                        )
+                        tmp_png_path = (
+                            tmp_png_upper
+                            if os.path.exists(tmp_png_upper)
+                            else tmp_png_lower
+                        )
+                    png_name = os.path.basename(tmp_png_path)
+                    img = bpy.data.images.get(png_name)
+                    if not img:
+                        img = bpy.data.images.load(tmp_png_path)
+                    node.image = img
+            else:
+                raise FileNotFoundError(texture)
+        else:
+            # convert to usable formats for blender
+            tmp_texture_path = os.path.join(TEMP_TEXTURES_PATH, tex_file)
 
-        if not os.path.exists(tmp_texture_path):
-            run_texconv(texture, TEMP_TEXTURES_PATH)
-        if not bpy.data.images.get(tex_file):
-            node.image = bpy.data.images.load(tmp_texture_path)
-        node.image = bpy.data.images[tex_file]
+            if not os.path.exists(tmp_texture_path):
+                run_texconv(texture, TEMP_TEXTURES_PATH)
+            if not bpy.data.images.get(tex_file):
+                node.image = bpy.data.images.load(tmp_texture_path)
+            node.image = bpy.data.images[tex_file]
     except:
         if node.label == "_clr":
             node.image = bpy.data.images.load(
